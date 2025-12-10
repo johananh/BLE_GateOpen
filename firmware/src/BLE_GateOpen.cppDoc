@@ -1,0 +1,237 @@
+/* BLE_GateOpen.ino
+   ESP32 NimBLE-based registration window:
+   - Admin writes: "ADMIN:<password>:<minutes>" to ADMIN_CHAR to open registration
+   - Users write: "REGISTER:<displayName>" to REG_CHAR while window is open
+   - Registered users saved in Preferences (NVS): addr (hex string) + name
+*/
+#include <Arduino.h>
+#include <NimBLEDevice.h>
+#include <Preferences.h>
+
+#define RELAY_PIN 25
+#define PULSE_MS 200
+
+// Config
+const char* DEVICE_NAME = "GateOpener-ESP32";
+const char* ADMIN_PASSWORD = "MySecret123";   // change this to your real admin password
+const int MAX_USERS = 100;
+
+// BLE UUIDs (short custom)
+#define SERVICE_UUID    "FF10"
+#define ADMIN_CHAR_UUID "FF20"
+#define REG_CHAR_UUID   "FF21"
+
+// Registration window state
+volatile bool registrationOpen = false;
+unsigned long registrationCloseAt = 0; // millis()
+
+// Preferences (NVS)
+Preferences prefs;
+const char* PREF_NAMESPACE = "gate_users";
+const char* PREF_KEY_COUNT = "user_cnt";
+
+// --- Helper functions ---
+
+String addrToStr(const NimBLEAddress &a) {
+  return String(a.toString().c_str());
+}
+
+int user_count() {
+  return prefs.getInt(PREF_KEY_COUNT, 0);
+}
+void user_count_set(int v) {
+  prefs.putInt(PREF_KEY_COUNT, v);
+}
+
+bool save_user(const String &addr, const String &name) {
+  int cnt = user_count();
+  if (cnt >= MAX_USERS) return false;
+  String kaddr = String("u") + cnt + "_addr";
+  String kname = String("u") + cnt + "_name";
+  prefs.putString(kaddr.c_str(), addr);
+  prefs.putString(kname.c_str(), name);
+  user_count_set(cnt + 1);
+  Serial.printf("Saved user %d: %s / %s\n", cnt, addr.c_str(), name.c_str());
+  return true;
+}
+
+bool is_authorized_addr(const String &addr) {
+  int cnt = user_count();
+  for (int i = 0; i < cnt; ++i) {
+    String a = prefs.getString((String("u") + i + "_addr").c_str(), "");
+    if (a.equalsIgnoreCase(addr)) return true;
+  }
+  return false;
+}
+
+// --- BLE Callbacks ---
+
+class ServerCallbacks : public NimBLEServerCallbacks {
+  void onConnect(NimBLEServer* pServer, NimBLEConnInfo& connInfo) override {
+    NimBLEAddress peer = connInfo.getAddress();
+    Serial.printf("Client connected: %s\n", peer.toString().c_str());
+  }
+
+  void onDisconnect(NimBLEServer* pServer, NimBLEConnInfo& connInfo, int reason) override {
+    Serial.printf("Client disconnected: %s (reason=%d)\n",
+                  connInfo.getAddress().toString().c_str(),
+                  reason);
+    NimBLEDevice::startAdvertising();
+  }
+};
+
+
+class AdminCharCallbacks : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic* pChar, NimBLEConnInfo& connInfo) override {
+    std::string v = pChar->getValue();
+    String s = String(v.c_str());
+    Serial.printf("ADMIN write: '%s'\n", s.c_str());
+
+    if (!s.startsWith("ADMIN:")) {
+      Serial.println("ADMIN: bad prefix");
+      return;
+    }
+    int p1 = s.indexOf(':', 6);
+    if (p1 < 0) {
+      Serial.println("ADMIN: missing parts");
+      return;
+    }
+    String pw = s.substring(6, p1);
+    String minutesStr = s.substring(p1 + 1);
+    int minutes = minutesStr.toInt();
+
+    if (pw != String(ADMIN_PASSWORD)) {
+      Serial.println("ADMIN: invalid password");
+      return;
+    }
+
+    if (minutes <= 0) {
+      registrationOpen = false;
+      registrationCloseAt = 0;
+      Serial.println("ADMIN: registration closed by admin.");
+      return;
+    }
+
+    registrationOpen = true;
+    registrationCloseAt = millis() + (unsigned long)minutes * 60UL * 1000UL;
+    Serial.printf("ADMIN: registration opened for %d min\n", minutes);
+  }
+};
+
+class RegCharCallbacks : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic* pChar, NimBLEConnInfo& connInfo) override {
+    std::string v = pChar->getValue();
+    String s = String(v.c_str());
+    NimBLEAddress peerAddr = connInfo.getAddress();
+    String peer = String(peerAddr.toString().c_str());
+
+    Serial.printf("REG write from %s: '%s'\n", peer.c_str(), s.c_str());
+
+    if (!registrationOpen) {
+      Serial.println("REG: registration closed -> reject");
+      return;
+    }
+    if (!s.startsWith("REGISTER:")) {
+      Serial.println("REG: bad payload");
+      return;
+    }
+
+    String displayName = s.substring(9);
+    if (displayName.length() == 0) displayName = "unknown";
+
+    if (is_authorized_addr(peer)) {
+      Serial.printf("REG: peer %s already registered\n", peer.c_str());
+      return;
+    }
+
+    if (!save_user(peer, displayName)) {
+      Serial.println("REG: user list full -> reject");
+      return;
+    }
+
+    Serial.printf("REG: registered %s as '%s'\n", peer.c_str(), displayName.c_str());
+
+    if (user_count() >= MAX_USERS) {
+      registrationOpen = false;
+      registrationCloseAt = 0;
+      Serial.println("REG: reached MAX_USERS, closing registration.");
+    }
+
+    NimBLEDevice::getServer()->disconnect(connInfo.getConnHandle());
+  }
+};
+
+// --- Setup BLE ---
+
+void startAdvertising(NimBLEAdvertising* pAdv) {
+  pAdv->start();
+  Serial.println("Advertising started");
+}
+
+void setupBLE() {
+  NimBLEDevice::init(DEVICE_NAME);
+  NimBLEDevice::setPower(ESP_PWR_LVL_P9);
+  NimBLEDevice::setSecurityAuth(true, true, true);
+  NimBLEDevice::setSecurityPasskey(123456);
+
+  NimBLEServer* pServer = NimBLEDevice::createServer();
+  pServer->setCallbacks(new ServerCallbacks());
+
+  NimBLEService* pSvc = pServer->createService(SERVICE_UUID);
+
+  NimBLECharacteristic* adminChar = pSvc->createCharacteristic(
+    ADMIN_CHAR_UUID,
+    NIMBLE_PROPERTY::WRITE
+  );
+  adminChar->setCallbacks(new AdminCharCallbacks());
+
+  NimBLECharacteristic* regChar = pSvc->createCharacteristic(
+    REG_CHAR_UUID,
+    NIMBLE_PROPERTY::WRITE
+  );
+  regChar->setCallbacks(new RegCharCallbacks());
+
+  pSvc->start();
+
+  // ---- Advertising ----
+  NimBLEAdvertisementData advData;
+  advData.setName(DEVICE_NAME);
+  advData.addServiceUUID(SERVICE_UUID);
+
+  // Manufacturer data: ID=0x0C8E (little endian) + custom bytes
+  uint8_t mfgData[5] = {0x8E, 0x0C, 0x01, 0x02, 0x03};
+  advData.setManufacturerData(std::string((char*)mfgData, sizeof(mfgData)));
+
+  NimBLEAdvertising* pAdv = NimBLEDevice::getAdvertising();
+  pAdv->setAdvertisementData(advData);
+
+  // optional scan response
+  NimBLEAdvertisementData scanData;
+  scanData.setName(DEVICE_NAME);
+  pAdv->setScanResponseData(scanData);
+
+  pAdv->start();
+  Serial.println("Advertising with Manufacturer ID 0x0C8E");
+}
+
+// --- Arduino setup/loop ---
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(RELAY_PIN, OUTPUT);
+  digitalWrite(RELAY_PIN, LOW);
+
+  prefs.begin(PREF_NAMESPACE, false);
+
+  Serial.println("Starting BLE Gate Registration service...");
+  setupBLE();
+}
+
+void loop() {
+  if (registrationOpen && registrationCloseAt != 0 && millis() > registrationCloseAt) {
+    registrationOpen = false;
+    registrationCloseAt = 0;
+    Serial.println("Registration window closed (timer).");
+  }
+  delay(200);
+}
